@@ -374,6 +374,72 @@ impl HerdrClient {
         self.call("tab.focus", dict(&[("tab_id", Value::str(tab_id))]), &["tab", "focus", tab_id]).map(|_| ())
     }
 
+    /// Open a focused tab labelled `label`, in `workspace_id` and `cwd` or
+    /// the ones Herdr picks, and return the id of its shell pane.
+    pub fn create_tab(&mut self, workspace_id: Option<&str>, cwd: Option<&str>, label: &str) -> Result<String> {
+        let mut params = vec![("label", Value::str(label)), ("focus", Value::Bool(true))];
+        let mut cli = vec!["tab", "create", "--label", label, "--focus"];
+        if let Some(workspace_id) = workspace_id {
+            params.push(("workspace_id", Value::str(workspace_id)));
+            cli.extend(["--workspace", workspace_id]);
+        }
+        if let Some(cwd) = cwd {
+            params.push(("cwd", Value::str(cwd)));
+            cli.extend(["--cwd", cwd]);
+        }
+        let result = self.call("tab.create", dict(&params), &cli)?;
+        result
+            .get("root_pane")
+            .and_then(|pane| pane.get("pane_id").as_str())
+            .map(String::from)
+            .ok_or_else(|| HerdrError::new("tab.create returned no pane"))
+    }
+
+    /// Start a `kind` agent in the shell pane `pane_id`, and return the agent
+    /// as Herdr reports it once ready. Herdr waits for that, up to 30 seconds.
+    pub fn start_agent(&mut self, pane_id: &str, kind: &str, args: &[String]) -> Result<Value> {
+        // Agent names are `[a-z][a-z0-9_-]{0,31}` and unique; the new pane's id is.
+        let name: String = format!("todo-{}", pane_id.to_ascii_lowercase())
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+            .take(32)
+            .collect();
+        let params = dict(&[
+            ("name", Value::str(&name)),
+            ("kind", Value::str(kind)),
+            ("pane_id", Value::str(pane_id)),
+            ("args", Value::List(args.iter().map(Value::str).collect())),
+            ("timeout_ms", Value::Int(30_000)),
+        ]);
+        let mut cli = vec!["agent", "start", &name, "--kind", kind, "--pane", pane_id, "--timeout", "30000"];
+        if !args.is_empty() {
+            cli.push("--");
+            cli.extend(args.iter().map(String::as_str));
+        }
+        let timeout = self.timeout;
+        self.timeout = 35.0;
+        let result = self.call("agent.start", params, &cli);
+        self.timeout = timeout;
+        Ok(result?.remove("agent").unwrap_or(Value::Null))
+    }
+
+    /// Type `command` and Enter into the shell in `pane_id`. A shell that is
+    /// still starting runs it once it is ready.
+    pub fn run_in_pane(&mut self, pane_id: &str, command: &str) -> Result<()> {
+        let params = dict(&[
+            ("pane_id", Value::str(pane_id)),
+            ("text", Value::str(command)),
+            ("keys", Value::List(vec![Value::str("enter")])),
+        ]);
+        self.call("pane.send_input", params, &["pane", "run", pane_id, command]).map(|_| ())
+    }
+
+    /// The pane as Herdr reports it now, agent and session included.
+    pub fn pane(&mut self, pane_id: &str) -> Result<Value> {
+        let mut result = self.call("pane.get", dict(&[("pane_id", Value::str(pane_id))]), &["pane", "get", pane_id])?;
+        Ok(result.remove("pane").unwrap_or(Value::Null))
+    }
+
     pub fn focus_agent(&mut self, target: &str) -> Result<()> {
         self.call("agent.focus", dict(&[("target", Value::str(target))]), &["agent", "focus", target]).map(|_| ())
     }

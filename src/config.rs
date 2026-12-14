@@ -37,6 +37,12 @@ pub struct Config {
     /// `"list"`, the flat alt-tab order, or `"tree"`: rows grouped under
     /// their workspace.
     pub layout: &'static str,
+    /// The shell command that starts each agent for a todo, by link kind
+    /// (`{"omp": "om"}`); an agent with none is started by Herdr.
+    pub session_commands: Map,
+    /// The tag the todo lists open filtered to, lowercase without `#`. A
+    /// search naming another tag drops it.
+    pub todo_tag: Option<String>,
 }
 
 /// Python's `int(value)` for whatever JSON put there; None where it raises.
@@ -111,6 +117,19 @@ impl Config {
             follow_new_sessions: get("follow_new_sessions").map(|v| v.is_true()).unwrap_or(false),
             actions,
             layout: if get("layout").and_then(|v| v.as_str()) == Some("tree") { "tree" } else { "list" },
+            session_commands: match get("session_commands") {
+                Some(Value::Dict(commands)) => {
+                    let mut kept = Map::new();
+                    for (kind, command) in commands.iter() {
+                        if let Some(command) = command.as_str().filter(|c| !pystr::strip(c).is_empty()) {
+                            kept.insert(kind.as_str(), Value::str(command));
+                        }
+                    }
+                    kept
+                }
+                _ => Map::new(),
+            },
+            todo_tag: get("todo_tag").and_then(|v| v.as_str()).and_then(crate::todos::tag),
         }
     }
 
@@ -232,6 +251,16 @@ mod tests {
         assert_eq!(config(r#"{"scope": "action"}"#).scope, "all");
         assert_eq!(config(r#"{"scope": "action", "actions": false}"#).scope, "all");
         assert_eq!(config(r#"{"scope": "action", "actions": true}"#).scope, "action");
+    }
+
+    #[test]
+    fn todo_tag_is_a_lowercase_word() {
+        assert_eq!(Config::default().todo_tag, None);
+        assert_eq!(with("todo_tag", "\"Work\"").todo_tag.as_deref(), Some("work"));
+        assert_eq!(with("todo_tag", "\" #work \"").todo_tag.as_deref(), Some("work"));
+        for value in ["\"\"", "\"#\"", "\"a b\"", "\"a,b\"", "1", "null", "[\"work\"]"] {
+            assert_eq!(with("todo_tag", value).todo_tag, None, "todo_tag = {}", value);
+        }
     }
 
     #[test]

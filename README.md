@@ -42,6 +42,10 @@ quick switcher, for the terminal.
   before you leap.
 - **closes tabs** — `⌦` on a row closes its tab once you confirm, so the
   session you are looking at is the session you can tidy.
+- **a todo list** — your todos are rows too, after the tabs. `&` or the word
+  `todo` narrows the list to them. Type one after `&` and press Enter to add
+  it, `space` marks it done, and Enter opens it in `$EDITOR` for the longer
+  version. The list is `~/.config/herdr/todos.md`, plain markdown.
 - **one small native binary** — written in Rust, no runtime to install. Herdr
   downloads the prebuilt binary for your platform when it installs the plugin.
   On a session with 2,000 rows, the first frame takes about 24 ms and a
@@ -309,6 +313,7 @@ Whichever you pick, Cmd+K is likely already taken by the terminal (usually
 | `tab` / `shift+tab` | cycle the filter |
 | `@` `%` `$` `!` on an empty query | filter to agents / panes / plain tabs / rows that need you |
 | `>` on an empty query | filter to plugin actions, with `"actions": true` |
+| `&` on an empty query | open the todo list, described under **Todos** below |
 | `backspace` on an empty query | clear the filter, then close the selected row's tab |
 | `delete` (fn+`⌫` on a Mac laptop) | close the selected row's tab, whatever is typed |
 | `ctrl+u` / `ctrl+w` / `ctrl+d` | clear the query and return to the opening filter / delete a word / forward delete |
@@ -393,6 +398,100 @@ work as they do in the list. Selecting a heading focuses that workspace. With a
 single workspace there are no headings and the rows stay flat; plugin actions
 follow the groups.
 
+**Todos.** Every todo is a row in Everything, after the tabs and before the
+plugin actions, so a fresh bar still opens on a place. A query that starts
+with the word `todo` searches only the todos: `todo milk` finds "buy milk".
+`&` on an empty query switches to the todo list, where the input line is the
+next todo:
+
+| Key | Does |
+| --- | --- |
+| type, then `enter` | in the todo list, add a todo to the end of the list |
+| `enter` on a todo | open it in `$VISUAL`, `$EDITOR` or `vi` |
+| `ctrl+j` on a linked todo | go to the pane that has the todo's session open, or start a new session when the link has no id. On any other row `ctrl+j` moves down. |
+| `space` on an empty query | mark the selected todo done. It stays in the file as `- [x] title` and leaves the lists. |
+| `ctrl+x` | mark the selected todo done while a search is typed, such as a tag. The search stays. |
+| `ctrl+d` on an empty query | in the todo list, show the done todos, newest first. Typing there searches them. `ctrl+d` again goes back to the open todos. With text typed, `ctrl+d` deletes forward. |
+| `backspace` on an empty query | in the todo list or the done todos, go back to Everything |
+
+The editor opens a temporary file with the title on the first line. Anything
+after a blank line is the todo's context. Save and quit to keep the change.
+If the editor exits with an error, or the first line is empty, the bar keeps
+the todo as it was. The preview shows the full context of the selected todo.
+Editing needs macOS or Linux.
+
+The list is `~/.config/herdr/todos.md`. Each todo is a `- title` line, and its
+context is indented two spaces below it:
+
+```markdown
+# Todos
+
+- Fix login bug (SSO)
+  Repro: sign in with Keycloak, token refresh loops.
+
+  Check the redirect URI.
+- buy milk
+```
+
+Lines above the first todo, such as the heading, stay as you wrote them. You
+can edit the file by hand while the bar is closed. To share the list, replace
+the file with a symlink into a synced folder; the bar writes through the link.
+Every change reads the file again first, so a clear or an edit applies to the
+todo as the file holds it now. A todo that has changed since the bar read it
+is left alone, and the footer says so.
+
+A todo you add from an oh-my-pi, pi, Claude Code or Codex pane is linked to
+that pane's session. The bar writes the agent and the session id on a context
+line, such as `omp: <session id>` or `claude: <session id>`, and does not show
+that line as the todo's summary. `ctrl+j` on a linked todo goes to the pane
+that has the session open, and the footer shows `^j jump` while one does. To
+resume a closed session, run `omp --resume=<session id>`, `claude --resume
+<session id>` or `codex resume <session id>`. To link a todo yourself, add the
+line in the editor. To remove a link, delete the line.
+
+A todo added from an agent pane also gets a `dir: <folder>` line with the
+folder that pane was in. The bar does not show it as the summary either.
+
+To start a new session for a todo, leave only the agent on the line, such as
+`omp:` or `claude:`. The footer shows `^j new session`. `ctrl+j` then opens a
+tab named after the todo in the workspace you opened the bar from, starts the
+agent in it, and writes the new session id on the line. The tab opens in the
+folder on the todo's `dir:` line, or in the folder you opened the bar from when
+there is none. The bar closes on the new tab. Claude gets its session id when
+it starts, so the link holds even when Claude stops to ask whether you trust
+the folder.
+
+Herdr starts the agent by its usual command (`omp`, `pi`, `claude`, `codex`).
+To start one with your own shell command, an alias or a wrapper script for
+example, set it in `session_commands`. The bar types the command into the new
+tab's shell, so shell functions and aliases work.
+
+A done todo is hidden from Everything and from the todo list, but a search
+still finds it: `todo login` or `login` shows "☑ fix login" with its context in
+the preview. Enter opens it in the editor, and `ctrl+j` goes to its session. To open a
+done todo again, remove `[x] ` in the file. To delete it, delete its lines.
+
+A todo you add gets a `created: YYYY-MM-DD` line, and marking it done adds a
+`completed: YYYY-MM-DD` line, both in local time. The row shows how many days
+the todo has been open, such as `open 3d`. A done todo shows the date it was
+done and the days it was open: `done 2026-12-01 · open 11d`. A todo without a
+`created:` line has no count. Add the line in the editor to start one. The
+dates are not shown as the todo's summary.
+
+To tag a todo, type `#` words with it: `glossary #game` adds "glossary" with a
+`tags: game` line. A todo typed without a tag gets the `todo_tag` from
+`config.json`. A tag is one word, stored lowercase. To change the tags, edit
+the `tags:` line, such as `tags: work, home`. The row shows each tag, such as
+`#work`.
+
+With `todo_tag` set, the todo lists show only the todos with that tag, and the
+todos with no tags. The footer shows the tag before the count, such as
+`#work 2/4`. A search that names another tag, with or without `#`, drops the
+default and shows the todos with that tag: `game` shows the todos tagged
+`game`. A search that names two tags shows the todos that have both. Other
+searches keep the default tag. In the todo list, only `#` words name a tag,
+because the input is the next todo.
+
 ## Configuring
 
 Optional. Write `config.json` in the plugin config directory
@@ -431,6 +530,8 @@ Optional. Write `config.json` in the plugin config directory
 | `scope` | `"all"` | the filter the bar opens with: `"agent"` (`@ agents`), `"pane"` (`% panes`), `"tab"` (`$ shells`), `"blocked"` (`! needs you`), `"action"` (`> actions`, with `"actions": true`) or `"all"`; `backspace` on an empty query still clears it, and `ctrl+u` returns to it |
 | `layout` | `"list"` | `"list"`, the flat alt-tab order, or `"tree"`: rows grouped under their workspace (see [Tree layout](#using-it)); the tree always shows workspace headings, whatever `workspaces` says |
 | `select_current` | `false` | `true` opens with the row you are in selected instead of the one you came from; the order stays the same, so that row follows the recently visited ones |
+| `todo_tag` | none | the tag the todo lists show, and the tag a todo typed without one gets: `"work"`. A search that names another tag shows that tag instead. See [Todos](#using-it) |
+| `session_commands` | `{}` | the shell command that starts a new session for a todo, by agent: `{"omp": "om", "claude": "claude --model opus"}`. An agent you leave out is started by Herdr. See [Todos](#using-it) |
 | `actions` | `false` | `true` lists plugin actions as rows that run on Enter; `>` filters to them. The list is read once per open |
 | `colors` | `{}` | role → `#rrggbb`, an ANSI name (`bright_blue`), or 0-255. Roles: `accent`, `match`, `text`, `muted`, `blocked`, `working`, `done`, `idle`, `unknown`, plus `agent_claude`, `agent_codex`, `agent_pi`, `agent_grok`, `agent_kimi`, `agent_gemini`, `agent_cursor`, `agent_opencode`, `agent_agy` |
 

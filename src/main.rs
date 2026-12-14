@@ -34,6 +34,7 @@ mod testutil;
 mod textutil;
 mod theme;
 mod title_watcher;
+mod todos;
 mod unicode_tables;
 
 fn main() {

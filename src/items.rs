@@ -8,17 +8,20 @@
 
 use crate::auto_title;
 use crate::fuzzy::Prepared;
+use crate::fxhash::FxHashMap;
 use crate::pyjson::{self, Value};
 use crate::pyos;
 use crate::pystr;
 use crate::tab_status;
-use crate::fxhash::FxHashMap;
 
 pub const KIND_AGENT: &str = "agent";
 pub const KIND_PANE: &str = "pane";
 pub const KIND_TAB: &str = "tab";
 pub const KIND_SPACE: &str = "space";
 pub const KIND_ACTION: &str = "action";
+pub const KIND_TODO: &str = "todo";
+/// The status of a done todo's row.
+pub const TODO_DONE: &str = "completed";
 
 /// This build's platform, as plugin manifests name it.
 pub const PLATFORM: &str = if cfg!(windows) {
@@ -63,6 +66,11 @@ pub struct Item {
     pub detail_field: isize,
     /// The plugin and action ids an action row invokes.
     pub plugin_action: Option<(String, String)>,
+    /// The agent kind and session id a todo can link this agent row by.
+    pub session: Option<(&'static str, String)>,
+    /// Extra facts for the right of the row, least important first: a
+    /// narrow row drops them from the front.
+    pub meta: Vec<String>,
 }
 
 pub struct ItemInit {
@@ -133,6 +141,8 @@ impl Item {
             prepared,
             detail_field,
             plugin_action: None,
+            session: None,
+            meta: Vec::new(),
         }
     }
 
@@ -221,7 +231,9 @@ fn summary_repeats_title(summary: &str, title: &str, cwd: &str, workspace: &str)
     if normalize(summary) == normalize(title) {
         return true;
     }
-    let Some(index) = summary.rfind(" | ") else { return false };
+    let Some(index) = summary.rfind(" | ") else {
+        return false;
+    };
     let head = &summary[..index];
     let suffix = &summary[index + 3..];
     let folder = normalize(pyos::basename(cwd.trim_end_matches('/')));
@@ -238,6 +250,24 @@ fn id_of(value: &Value) -> Option<String> {
     } else {
         None
     }
+}
+
+/// An agent's kind and session id, as a todo's link line names them. pi and
+/// oh-my-pi report the transcript path, `<timestamp>_<session id>.jsonl`;
+/// Claude and Codex report the id.
+pub fn session_of(agent: &Value, pane: &Value) -> Option<(&'static str, String)> {
+    let kind = *crate::todos::SESSION_KINDS.iter().find(|kind| agent.get("agent").as_str() == Some(**kind))?;
+    let session = if agent.get("agent_session").truthy() { agent.get("agent_session") } else { pane.get("agent_session") };
+    let value = session.get("value").as_str()?;
+    let id = match (kind, session.get("kind").as_str()) {
+        ("pi" | "omp", Some("path")) if auto_title::is_session_path(value) => {
+            let name = value.rsplit(['/', '\\']).next()?.strip_suffix(".jsonl")?;
+            name.rsplit_once('_').map_or(name, |(_, id)| id)
+        }
+        ("claude" | "codex", Some("id")) => value,
+        _ => return None,
+    };
+    auto_title::is_session_id(id).then(|| (kind, id.to_string()))
 }
 
 fn tab_number_of(record: &Value) -> Option<Value> {
@@ -470,7 +500,7 @@ pub fn build_items(snapshot: &Value) -> Vec<Item> {
                 let agent_kind = first(&[agent.get("display_agent"), agent.get("agent")]);
                 let agent_name = first(&[agent.get("name")]);
                 let key = id_of(pane_id).unwrap_or_else(|| pyjson::py_str(tab_id));
-                items.push(Item::new(ItemInit {
+                let mut item = Item::new(ItemInit {
                     kind: KIND_AGENT,
                     key,
                     title,
@@ -487,7 +517,9 @@ pub fn build_items(snapshot: &Value) -> Vec<Item> {
                     focused: pyjson::py_eq(pane_id, focused_pane_id)
                         || (tab_agents.len() == 1 && pyjson::py_eq(tab_id, focused_tab_id)),
                     extra_terms: Vec::new(),
-                }));
+                });
+                item.session = session_of(agent, pane);
+                items.push(item);
             }
         }
         items
@@ -653,6 +685,42 @@ pub fn build_action_items(actions: &[Value], enabled: Option<&[String]>, platfor
     items
 }
 
+/// One row per todo, in file order; the key is the todo's index. A dated
+/// todo shows how many days it has been open, as of `today`, or was. Its
+/// tags show as `#tag` and are searched like the title.
+pub fn build_todo_items(todos: &[crate::todos::Todo], today: Option<&str>) -> Vec<Item> {
+    todos
+        .iter()
+        .enumerate()
+        .map(|(index, todo)| {
+            let tags: Vec<String> = crate::todos::tags(&todo.note).iter().map(|tag| format!("#{}", tag)).collect();
+            let mut item = Item::new(ItemInit {
+                kind: KIND_TODO,
+                key: format!("todo:{}", index),
+                title: todo.title.clone(),
+                detail: crate::todos::summary(&todo.note),
+                subtitle: String::new(),
+                workspace_id: String::new(),
+                workspace_label: String::new(),
+                tab_id: None,
+                pane_id: None,
+                agent: None,
+                agent_name: None,
+                status: if todo.done { TODO_DONE } else { KIND_TODO }.into(),
+                tab_number: None,
+                focused: false,
+                extra_terms: tags.clone(),
+            });
+            item.meta.extend(tags);
+            if todo.done {
+                item.meta.extend(crate::todos::completed(&todo.note).map(|date| format!("done {}", date)));
+            }
+            item.meta.extend(crate::todos::days_open(todo, today).map(|days| format!("open {}d", days)));
+            item
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     // Ported from the Python release's tests/test_items.py.
@@ -665,6 +733,29 @@ mod tests {
 
     fn by_kind(items: &[Item], kind: &str) -> Vec<Item> {
         items.iter().filter(|i| i.kind == kind).cloned().collect()
+    }
+
+    #[test]
+    fn a_dated_todo_shows_its_days_open_and_a_done_one_its_date() {
+        use crate::todos::Todo;
+        let todo = |title: &str, note: &str, done: bool| Todo { title: title.into(), note: note.into(), done };
+        let list = [
+            todo("open", "created: 2026-11-29", false),
+            todo("done", "created: 2026-11-20\ncompleted: 2026-12-01", true),
+            todo("by hand", "", true),
+        ];
+        let meta: Vec<Vec<String>> = build_todo_items(&list, Some("2026-12-02")).into_iter().map(|item| item.meta).collect();
+        assert_eq!(meta, [vec!["open 3d".to_string()], vec!["done 2026-12-01".into(), "open 11d".into()], vec![]]);
+        assert!(build_todo_items(&list, None)[0].meta.is_empty(), "no clock, no count");
+    }
+
+    #[test]
+    fn a_todo_shows_its_tags_and_a_search_finds_them() {
+        let todo = crate::todos::Todo { title: "sell screen".into(), note: "tags: game, art\ncreated: 2026-12-01".into(), done: false };
+        let item = build_todo_items(&[todo], Some("2026-12-02")).remove(0);
+        assert_eq!(item.meta, ["#game", "#art", "open 1d"], "the tags go first when the row is narrow");
+        assert!(item.fields.contains(&"#game".to_string()), "{:?}", item.fields);
+        assert_eq!(item.detail, "", "the tags are not the summary");
     }
 
     fn pane(items: &[Item], id: &str) -> Item {
@@ -778,14 +869,42 @@ mod tests {
                 "agents": [{"pane_id": "p1", "tab_id": "t1", "agent": "pi", "cwd": "/work/app"}]}"#,
         )
         .unwrap();
-        for (terminal_title, expected) in [
-            ("π - Fix search - app", ""),
-            ("π - Ship CLI changes - app", "Ship CLI changes"),
-        ] {
+        for (terminal_title, expected) in [("π - Fix search - app", ""), ("π - Ship CLI changes - app", "Ship CLI changes")] {
             set(&mut snapshot, "agents", 0, "terminal_title_stripped", Value::str(terminal_title));
             let item = by_kind(&build_items(&snapshot), KIND_AGENT).remove(0);
             assert_eq!(item.detail, expected, "terminal title {terminal_title:?}");
             assert_eq!(item.title, "Fix search", "terminal title {terminal_title:?}");
+        }
+    }
+
+    #[test]
+    fn agent_rows_carry_their_session() {
+        let mut snapshot = pyjson::loads(
+            r#"{"tabs": [{"tab_id": "t1"}], "panes": [{"pane_id": "p1", "tab_id": "t1"}],
+                "agents": [{"pane_id": "p1", "tab_id": "t1", "agent": "omp"}]}"#,
+        )
+        .unwrap();
+        let id = "01a21e61-e3b8-7000-8784-abaa478534e2";
+        let path = format!("/home/me/.omp/agent/sessions/-work-app/2026-11-27T19-01-01-496Z_{}.jsonl", id);
+        let by_path = pyjson::loads(&format!(r#"{{"kind": "path", "value": "{}"}}"#, path)).unwrap();
+        let by_id = pyjson::loads(&format!(r#"{{"kind": "id", "value": "{}"}}"#, id)).unwrap();
+        for (kind, session, linked) in [
+            ("omp", by_path.clone(), true),
+            ("pi", by_path.clone(), true),
+            ("claude", by_id.clone(), true),
+            ("codex", by_id.clone(), true),
+            ("claude", by_path.clone(), false),
+            ("omp", by_id.clone(), false),
+            ("opencode", by_id.clone(), false),
+            ("omp", pyjson::loads(r#"{"kind": "path", "value": "/s/2026_not-an-id.jsonl"}"#).unwrap(), false),
+            ("codex", pyjson::loads(r#"{"kind": "id", "value": "not-an-id"}"#).unwrap(), false),
+            ("omp", Value::Null, false),
+        ] {
+            set(&mut snapshot, "agents", 0, "agent", Value::str(kind));
+            set(&mut snapshot, "agents", 0, "agent_session", session.clone());
+            let item = by_kind(&build_items(&snapshot), KIND_AGENT).remove(0);
+            let expected = linked.then(|| (kind, id.to_string()));
+            assert_eq!(item.session, expected, "{kind} {session:?}");
         }
     }
 

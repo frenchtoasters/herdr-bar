@@ -8,7 +8,7 @@
 
 use crate::age::format_age;
 use crate::icons;
-use crate::items::{Item, KIND_ACTION, KIND_PANE, KIND_SPACE};
+use crate::items::{Item, KIND_ACTION, KIND_PANE, KIND_SPACE, KIND_TODO};
 use crate::pyos;
 use crate::pystr;
 use crate::textutil::{display_width, pad, truncate, truncate_middle, window_positions};
@@ -303,6 +303,9 @@ pub fn render_row(
     if let Some(age) = age {
         meta.push(vec![Segment::new("muted", format_age(age))]);
     }
+    for fact in &item.meta {
+        meta.push(vec![Segment::new("muted", fact.clone())]);
+    }
     let word = status_word(&item.status);
     if !word.is_empty() {
         let marks = field_marks(item, row, word, 0);
@@ -566,6 +569,9 @@ pub fn render_preview(
     if item.kind == KIND_ACTION {
         return render_action_preview(theme, item, width, height);
     }
+    if item.kind == KIND_TODO {
+        return render_todo_preview(theme, item, lines, width, height);
+    }
     let mut out: Vec<String> = Vec::new();
     let mut header = vec![Segment::bold("text", truncate(&item.title, width), true)];
     let room = width - plain_width(&header) - display_width(DETAIL_SEP) as isize;
@@ -618,6 +624,27 @@ fn render_action_preview(theme: &Theme, item: &Item, width: isize, height: isize
     let body = if item.detail.is_empty() { vec!["no description".to_string()] } else { wrap(&item.detail, width) };
     for line in body {
         out.push(segments_to_text(theme, &[Segment::new("muted", truncate(&line, width))], ""));
+    }
+    out.resize(height as usize, String::new());
+    out
+}
+
+/// A todo's title and its whole note, wrapped, from the top.
+fn render_todo_preview(theme: &Theme, item: &Item, note: &[String], width: isize, height: isize) -> Vec<String> {
+    let mut out = wrap(&item.title, width)
+        .iter()
+        .map(|line| segments_to_text(theme, &[Segment::bold("text", truncate(line, width), true)], ""))
+        .collect::<Vec<_>>();
+    out.push(segments_to_text(theme, &[Segment::new("unknown", "─".repeat(width as usize))], ""));
+    if note.is_empty() {
+        out.push(segments_to_text(theme, &[Segment::new("unknown", "no context · ⏎ adds some")], ""));
+    }
+    for line in note {
+        // Blank lines are kept: they are the note's paragraphs.
+        let wrapped = if line.trim().is_empty() { vec![String::new()] } else { wrap(line, width) };
+        for part in wrapped {
+            out.push(segments_to_text(theme, &[Segment::new("muted", truncate(&part, width))], ""));
+        }
     }
     out.resize(height as usize, String::new());
     out
@@ -850,6 +877,20 @@ mod tests {
         assert!(r.contains(&format!("\x1b[4m{}week", theme.fg("match"))));
         assert!(!r.contains(&format!("\x1b[4m{} loading", theme.fg("match"))));
         assert_eq!(visible_width(&r), 60);
+    }
+
+    #[test]
+    fn a_todo_shows_its_dates_and_a_narrow_row_keeps_the_days_open() {
+        let list = [crate::todos::Todo {
+            title: "ship it".into(),
+            note: "created: 2026-11-20\ncompleted: 2026-12-01".into(),
+            done: true,
+        }];
+        let item = crate::items::build_todo_items(&list, None).remove(0);
+        let wide = strip_ansi(&draw(&theme(), &item, &row(&[]), 80, false, None));
+        assert!(wide.trim_end().ends_with("done 2026-12-01 · open 11d"), "{wide:?}");
+        let narrow = strip_ansi(&draw(&theme(), &item, &row(&[]), 36, false, None));
+        assert!(narrow.trim_end().ends_with("open 11d") && !narrow.contains("2026"), "{narrow:?}");
     }
 
     #[test]

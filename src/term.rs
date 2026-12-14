@@ -178,6 +178,26 @@ mod backend {
         pub fn read(&mut self) -> Vec<u8> {
             read_fd(self.in_fd, 4096)
         }
+
+        /// Hand the screen and keyboard to `child` (an editor), then take
+        /// them back. The caller redraws everything afterwards.
+        pub fn suspended<T>(&mut self, child: impl FnOnce() -> T) -> Option<T> {
+            self.write(&exit_sequence(self.mouse));
+            self.flush();
+            if let Some(saved) = self.saved {
+                unsafe {
+                    libc::tcsetattr(self.in_fd, libc::TCSADRAIN, &saved);
+                }
+            }
+            let result = child();
+            if let Some(saved) = self.saved {
+                setraw(self.in_fd, saved);
+            }
+            self.write(&enter_sequence(self.mouse));
+            self.flush();
+            RESIZED.store(true, Ordering::SeqCst);
+            Some(result)
+        }
     }
 
     impl Drop for Terminal {
@@ -554,6 +574,12 @@ mod backend {
 
         pub fn read(&mut self) -> Vec<u8> {
             reader().lock().unwrap().read()
+        }
+
+        /// Not on Windows: the console reader thread would compete with the
+        /// child for every key. None tells the caller it did not run.
+        pub fn suspended<T>(&mut self, _child: impl FnOnce() -> T) -> Option<T> {
+            None
         }
     }
 

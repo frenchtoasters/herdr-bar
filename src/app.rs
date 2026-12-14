@@ -6,7 +6,10 @@ use crate::config::Config;
 use crate::fuzzy::{match_prepared, split_query, Match, Term};
 use crate::fxhash::FxHashMap;
 use crate::icons;
-use crate::items::{build_action_items, build_items, build_pane_items, Item, KIND_ACTION, KIND_AGENT, KIND_PANE, KIND_SPACE, KIND_TAB, PLATFORM};
+use crate::items::{
+    build_action_items, build_items, build_pane_items, build_todo_items, clean_str, Item, KIND_ACTION, KIND_AGENT, KIND_PANE,
+    KIND_SPACE, KIND_TAB, KIND_TODO, PLATFORM, TODO_DONE, session_of,
+};
 use crate::keys::{Event, KeyDecoder, MouseKind};
 use crate::mru::Recents;
 use crate::paint::Painter;
@@ -16,7 +19,9 @@ use crate::render::{self, compute_layout, scrollbar_column, Layout, Row, Tree};
 use crate::term::Terminal;
 use crate::textutil::{pad, sanitize};
 use crate::theme::Theme;
+use crate::todos::{self, Todo};
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -31,6 +36,7 @@ fn scope_sigil(text: &str) -> Option<&'static str> {
         "$" => "tab",
         "!" => "blocked",
         ">" => "action",
+        "&" => "todo",
         _ => return None,
     })
 }
@@ -43,8 +49,32 @@ fn scope_chip(scope: &str) -> &'static str {
         "tab" => "$ shells",
         "blocked" => "! needs you",
         "action" => "> actions",
+        "todo" => "& todos",
+        "done" => "& done",
         _ => "",
     }
+}
+
+/// Places, then todos, then plugin actions: Enter on a fresh bar should take
+/// you somewhere, and a todo is closer to the work than an action.
+fn kind_order(item: &Item) -> u8 {
+    if item.kind == KIND_ACTION {
+        2
+    } else if item.kind == KIND_TODO {
+        1
+    } else {
+        0
+    }
+}
+
+/// Done todos only show up in a search, to get back to their context.
+fn is_done_todo(item: &Item) -> bool {
+    item.kind == KIND_TODO && item.status == TODO_DONE
+}
+
+/// A first search term that narrows Everything to the todos.
+fn is_todo_word(term: &str) -> bool {
+    matches!(pystr::casefold(term).as_str(), "todo" | "todos")
 }
 
 pub const TITLE_BONUS: i64 = 40;
@@ -53,11 +83,18 @@ pub const PREVIEW_TTL: f64 = 1.5;
 pub const ESC_TIMEOUT: f64 = 0.04;
 pub const STATUS_TTL: f64 = 2.5;
 
-pub const PLACEHOLDER: &str = "jump to a tab, pane or agent…    @ agents   % panes   $ shells   ! needs you";
+pub const PLACEHOLDER: &str = "jump to a tab, pane or agent…    @ agents   % panes   $ shells   ! needs you   & todos";
 pub const PLACEHOLDER_SHORT: &str = "jump to a tab, pane or agent…";
 pub const PLACEHOLDER_ACTIONS: &str =
-    "jump to a tab, pane or agent, or run an action…    @ agents   % panes   $ shells   ! needs you   > actions";
+    "jump to a tab, pane or agent, or run an action…    @ agents   % panes   $ shells   ! needs you   & todos   > actions";
 pub const PLACEHOLDER_ACTIONS_SHORT: &str = "jump, or run an action…";
+pub const PLACEHOLDER_TODO: &str = "type a todo and press enter…";
+pub const PLACEHOLDER_DONE: &str = "search the done todos…";
+
+/// The todo list and the done todos, which `^d` switches between.
+fn is_todo_scope(scope: &str) -> bool {
+    scope == "todo" || scope == "done"
+}
 
 /// time.monotonic(): seconds on a clock that only moves forward. It starts
 /// far from zero, as Python's does, so "never" (0.0) is long ago.
@@ -66,20 +103,20 @@ pub fn monotonic() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64() + 1_000_000.0
 }
 
-fn char_len(text: &str) -> usize {
+pub(crate) fn char_len(text: &str) -> usize {
     text.chars().count()
 }
 
-fn char_slice(text: &str, start: usize, stop: usize) -> String {
+pub(crate) fn char_slice(text: &str, start: usize, stop: usize) -> String {
     text.chars().skip(start).take(stop.saturating_sub(start)).collect()
 }
 
-fn char_from(text: &str, start: usize) -> String {
+pub(crate) fn char_from(text: &str, start: usize) -> String {
     text.chars().skip(start).collect()
 }
 
 /// The words of a backward delete: `head.rstrip()`, cut after its last space.
-fn delete_word_head(text: &str, cursor: usize) -> String {
+pub(crate) fn delete_word_head(text: &str, cursor: usize) -> String {
     let head = char_slice(text, 0, cursor);
     let head = pystr::rstrip(&head);
     match head.rfind(' ') {
@@ -89,7 +126,7 @@ fn delete_word_head(text: &str, cursor: usize) -> String {
 }
 
 /// `" ".join(text.split())`
-fn squeeze(text: &str) -> String {
+pub(crate) fn squeeze(text: &str) -> String {
     pystr::split_whitespace(text).join(" ")
 }
 
@@ -137,11 +174,13 @@ pub fn score_item<'a>(terms: &[Term], item: &'a Item, memo: &mut Memo<'a>) -> Op
 pub enum Outcome {
     Cancel,
     Confirm,
+    /// Go to this pool item, which need not be on screen.
+    Jump(usize),
 }
 
-/// How a match ranks: score, then places before actions, recency, status,
-/// and shorter titles first.
-type SortKey = (i64, bool, usize, i64, usize);
+/// How a match ranks: score, then places before todos before actions,
+/// recency, status, and shorter titles first.
+type SortKey = (i64, u8, usize, i64, usize);
 
 /// The rows one snapshot makes, before the bar takes them in.
 pub struct Pool {
@@ -176,11 +215,20 @@ pub struct Bar {
     pub config: Config,
     pub recents: Recents,
     pub theme: Theme,
-    /// Rows point into this: the tab and agent items, the pane items, then
-    /// the action items.
+    /// Rows point into this: the tab and agent items, the pane items, the
+    /// action items, then the todo items.
     pub pool: Vec<Item>,
     item_count: usize,
     pane_end: usize,
+    action_end: usize,
+    /// The todo file, and the list last read from or written to it.
+    pub todo_path: Option<PathBuf>,
+    pub todos: Vec<Todo>,
+    /// The local date when the bar opened, `YYYY-MM-DD`: what new and
+    /// finished todos are dated, and open ones counted to.
+    pub today: Option<String>,
+    /// A todo to open in the editor once the key handling is done.
+    pub pending_edit: Option<Todo>,
     /// The action rows, read once per run: plugins cannot change while the
     /// popup owns the screen.
     pub actions: Vec<Item>,
@@ -230,6 +278,13 @@ impl Bar {
             pool: Vec::new(),
             item_count: 0,
             pane_end: 0,
+            action_end: 0,
+            // Tests that want a todo file set one; none read the real one.
+            todo_path: if cfg!(test) { None } else { todos::default_path() },
+            todos: Vec::new(),
+            // Tests that count days set the date they count to.
+            today: if cfg!(test) { None } else { todos::today() },
+            pending_edit: None,
             actions: Vec::new(),
             rows: Vec::new(),
             tree_headers: 0,
@@ -272,7 +327,11 @@ impl Bar {
     }
 
     pub fn action_items(&self) -> &[Item] {
-        &self.pool[self.pane_end..]
+        &self.pool[self.pane_end..self.action_end]
+    }
+
+    pub fn todo_items(&self) -> &[Item] {
+        &self.pool[self.action_end..]
     }
 
     // -- data ---------------------------------------------------------------
@@ -284,6 +343,12 @@ impl Bar {
     pub fn bootstrap(&mut self, pool: Result<Pool>, answer: Vec<u8>) -> Result<()> {
         let pool = pool?;
         self.snapshot_answer = answer;
+        if let Some(path) = self.todo_path.clone() {
+            match todos::load(&path) {
+                Ok(list) => self.todos = list,
+                Err(message) => self.flash(message),
+            }
+        }
         self.install(pool, false);
         if self.config.select_current {
             // Open on the row you are in instead of the one you came from.
@@ -337,10 +402,20 @@ impl Bar {
         let mut items = pool.items;
         self.pane_end = items.len();
         items.extend(self.actions.iter().cloned());
+        self.action_end = items.len();
+        items.extend(build_todo_items(&self.todos, self.today.as_deref()));
         let old = std::mem::replace(&mut self.pool, items);
         crate::par::drop_aside(old, self.pool.len() >= crate::par::MIN_PARALLEL);
         self.last_refresh = monotonic();
         self.rebuild(if force { None } else { keep });
+    }
+
+    /// Show `list` as the todo rows, keeping the rest of the pool.
+    fn install_todos(&mut self, list: Vec<Todo>, keep_key: Option<String>) {
+        self.pool.truncate(self.action_end);
+        self.pool.extend(build_todo_items(&list, self.today.as_deref()));
+        self.todos = list;
+        self.rebuild(keep_key);
     }
 
     pub fn rebuild(&mut self, keep_key: Option<String>) {
@@ -371,7 +446,7 @@ impl Bar {
     }
 
     fn tree_layout(&self) -> bool {
-        self.config.layout == "tree" && self.scope != "action"
+        self.config.layout == "tree" && self.scope != "action" && !is_todo_scope(self.scope)
     }
 
     /// `rows` grouped under their workspaces, with how many headings were
@@ -460,6 +535,8 @@ impl Bar {
             "tab" => item.kind == KIND_TAB,
             "blocked" => item.status == "blocked" || item.status == "done",
             "action" => item.kind == KIND_ACTION,
+            "todo" => item.kind == KIND_TODO,
+            "done" => is_done_todo(item),
             _ => true,
         }
     }
@@ -467,13 +544,39 @@ impl Bar {
     fn filter(&self) -> Vec<Row> {
         let source: Vec<usize> = match self.scope {
             "pane" => (self.item_count..self.pane_end).collect(),
-            "action" => (self.pane_end..self.pool.len()).collect(),
+            "action" => (self.pane_end..self.action_end).collect(),
+            "todo" | "done" => (self.action_end..self.pool.len()).collect(),
             "all" => (0..self.pool.len()).collect(),
             _ => (0..self.item_count).collect(),
         };
-        let candidates: Vec<usize> = source.into_iter().filter(|&i| self.in_scope(&self.pool[i])).collect();
-        let terms = split_query(&self.query);
+        let mut candidates: Vec<usize> = source.into_iter().filter(|&i| self.in_scope(&self.pool[i])).collect();
+        let mut terms = split_query(&self.query);
+        if self.scope == "all" && terms.first().is_some_and(|term| is_todo_word(term)) {
+            // "todo" names the list rather than searching for the word, as `&` does.
+            terms.remove(0);
+            candidates.retain(|&i| self.pool[i].kind == KIND_TODO);
+        }
+        let named = self.named_tags(&terms);
+        candidates.retain(|&i| self.todo_of(&self.pool[i]).is_none_or(|todo| self.keeps_tags(todo, &named)));
+        if self.scope == "todo" {
+            // Here the input is the next todo, not a search: keep the file's order.
+            candidates.retain(|&i| !is_done_todo(&self.pool[i]));
+            return candidates
+                .into_iter()
+                .map(|item| Row { item, positions: Vec::new(), field_positions: BTreeMap::new(), tree: Tree::None })
+                .collect();
+        }
+        if terms.is_empty() && self.scope == "done" {
+            // Newest first; a todo marked done by hand has no date and goes last.
+            let completed = |i: usize| self.todo_of(&self.pool[i]).and_then(|todo| todos::completed(&todo.note));
+            candidates.sort_by(|&a, &b| completed(b).cmp(&completed(a)));
+            return candidates
+                .into_iter()
+                .map(|item| Row { item, positions: Vec::new(), field_positions: BTreeMap::new(), tree: Tree::None })
+                .collect();
+        }
         if terms.is_empty() {
+            candidates.retain(|&i| !is_done_todo(&self.pool[i]));
             return self
                 .resting_order(&candidates)
                 .into_iter()
@@ -492,9 +595,9 @@ impl Bar {
                 let Some((score, by_field)) = score_item(&terms, item, &mut memo) else { continue };
                 let rank = recents.rank(&item.key, &item.title).unwrap_or(999);
                 let positions = by_field.get(&0).cloned().unwrap_or_default();
-                // On a tie the place beats the action: Enter should go somewhere.
+                // On a tie the place beats the todo and the action: Enter should go somewhere.
                 scored.push((
-                    (-score, item.kind == KIND_ACTION, rank, item.status_rank(), char_len(&item.title)),
+                    (-score, kind_order(item), rank, item.status_rank(), char_len(&item.title)),
                     Row { item: index, positions, field_positions: by_field, tree: Tree::None },
                 ));
             }
@@ -526,10 +629,10 @@ impl Bar {
         recent.sort_by_key(|entry| entry.0);
         rest.sort_by(|&a, &b| {
             let (a, b) = (&self.pool[a], &self.pool[b]);
-            let key = |item: &Item| (item.kind == KIND_ACTION, item.kind == KIND_SPACE, item.status_rank());
+            let key = |item: &Item| (kind_order(item), item.kind == KIND_SPACE, item.status_rank());
             key(a).cmp(&key(b)).then_with(|| {
-                if a.kind == KIND_ACTION {
-                    // Last, in Herdr's order, which keeps each plugin's together.
+                if a.kind == KIND_ACTION || a.kind == KIND_TODO {
+                    // Last, in Herdr's or the file's order, which keeps each plugin's together.
                     return std::cmp::Ordering::Equal;
                 }
                 a.workspace_label
@@ -607,10 +710,22 @@ impl Bar {
         if pasted {
             text = squeeze(&text);
         }
+        if self.query.is_empty() && text == " " && !pasted && self.selected_todo().is_some_and(|todo| !todo.done) {
+            // Space on an empty line marks the todo done: it is never the start of one.
+            self.complete_todo();
+            return;
+        }
         if text.is_empty() || (self.query.is_empty() && pystr::strip(&text).is_empty()) {
             return;
         }
-        if self.query.is_empty() && char_len(&text) == 1 {
+        if self.query.is_empty() && text == "&" && self.scope != "todo" {
+            // Outside the tab cycle, so it is always one key away.
+            self.scope = "todo";
+            self.selected = 0;
+            self.rebuild(None);
+            return;
+        }
+        if self.query.is_empty() && char_len(&text) == 1 && self.scope != "todo" {
             if let Some(scope) = scope_sigil(&text).filter(|scope| self.scopes().contains(scope)) {
                 // A leading sigil is a filter, not a character: "@" scopes the
                 // list to agents instead of searching for a literal at sign.
@@ -657,6 +772,12 @@ impl Bar {
     pub fn handle_key(&mut self, name: &str) -> Option<Outcome> {
         match name {
             "esc" | "ctrl+c" | "ctrl+g" | "ctrl+q" => return Some(Outcome::Cancel),
+            "enter" if self.scope == "todo" && !clean_str(&self.query).is_empty() => self.add_todo(),
+            "enter" if self.selected_todo().is_some() => self.pending_edit = self.selected_todo(),
+            // On a todo linked to an open session ^j goes there, on one whose link has
+            // no id yet it starts a session; elsewhere it moves down.
+            "ctrl+j" if self.selected_linked_agent().is_some() => return self.selected_linked_agent().map(Outcome::Jump),
+            "ctrl+j" if self.selected_unstarted_link().is_some() => return self.start_session(),
             "enter" => return if self.rows.is_empty() { None } else { Some(Outcome::Confirm) },
             "up" | "ctrl+p" | "ctrl+k" => self.move_by(-1, true),
             "down" | "ctrl+n" | "ctrl+j" => self.move_by(1, true),
@@ -682,6 +803,12 @@ impl Bar {
             }
             "backspace" => self.backspace(),
             "delete" => self.request_close(),
+            "ctrl+d" if self.query.is_empty() && is_todo_scope(self.scope) => {
+                // Nothing to delete, so it switches between the open and the done todos.
+                self.scope = if self.scope == "todo" { "done" } else { "todo" };
+                self.selected = 0;
+                self.rebuild(None);
+            }
             "ctrl+d" => {
                 // Forward delete lives here now that ⌦ closes tabs.
                 if self.cursor < char_len(&self.query) {
@@ -704,9 +831,249 @@ impl Bar {
                 self.dirty = true;
             }
             "ctrl+r" => self.request_rename(),
+            // Space marks done only on an empty line; with a search typed, such
+            // as a tag, ^x does.
+            "ctrl+x" if self.selected_todo().is_some_and(|todo| !todo.done) => self.complete_todo(),
             _ => {}
         }
         None
+    }
+
+    // -- todos --------------------------------------------------------------
+
+    /// Change the todo file, then show what it now holds. `change` reports
+    /// whether it changed anything; the file may have moved on since it was
+    /// read, so changes find their todo by content, never by position.
+    /// None when the file could not be changed, which is already flashed.
+    fn change_todos(&mut self, keep_key: Option<String>, change: impl FnOnce(&mut Vec<Todo>) -> bool) -> Option<bool> {
+        let Some(path) = self.todo_path.clone() else {
+            self.flash("no home directory for the todo file");
+            return None;
+        };
+        match todos::update(&path, change) {
+            Ok((list, changed)) => {
+                self.install_todos(list, keep_key);
+                Some(changed)
+            }
+            Err(message) => {
+                self.flash(message);
+                None
+            }
+        }
+    }
+
+    fn selected_todo(&self) -> Option<Todo> {
+        let item = self.rows.get(self.selected).map(|row| &self.pool[row.item])?;
+        self.todo_of(item).cloned()
+    }
+
+    /// The todo a todo row shows.
+    fn todo_of(&self, item: &Item) -> Option<&Todo> {
+        let index = item.key.strip_prefix("todo:")?.parse::<usize>().ok()?;
+        self.todos.get(index)
+    }
+
+    /// The search terms that name a tag some todo has, with or without `#`.
+    /// On the todo filter the input is a new todo, so only its `#tag` words
+    /// count: the list shows where it will go.
+    fn named_tags(&self, terms: &[String]) -> Vec<String> {
+        let known: Vec<String> = self.todos.iter().flat_map(|todo| todos::tags(&todo.note)).collect();
+        let as_tag = if self.scope == "todo" { todos::typed_tag } else { todos::tag };
+        terms.iter().filter_map(|term| as_tag(term)).filter(|tag| known.contains(tag)).collect()
+    }
+
+    /// Whether the tag filter shows `todo`. Tags a search names replace the
+    /// default tag; an untagged todo shows under the default, not under a
+    /// named tag.
+    fn keeps_tags(&self, todo: &Todo, named: &[String]) -> bool {
+        let tags = todos::tags(&todo.note);
+        if !named.is_empty() {
+            return named.iter().all(|tag| tags.contains(tag));
+        }
+        self.config.todo_tag.as_ref().is_none_or(|default| tags.is_empty() || tags.contains(default))
+    }
+
+    /// The agent row of the live session `todo` is linked to.
+    fn linked_agent(&self, todo: &Todo) -> Option<usize> {
+        let session_id = todos::link(&todo.note)?.id?;
+        self.items().iter().position(|item| item.kind == KIND_AGENT && item.session.as_ref().is_some_and(|(_, id)| *id == session_id))
+    }
+
+    /// The selected todo and its agent, when its link has no session yet.
+    fn selected_unstarted_link(&self) -> Option<(Todo, &'static str)> {
+        let todo = self.selected_todo()?;
+        let link = todos::link(&todo.note).filter(|link| link.id.is_none())?;
+        Some((todo, link.kind))
+    }
+
+    /// `^j` on a todo whose link has no session: open a tab in the workspace
+    /// you came from and the todo's `dir:` folder (else yours), start the
+    /// agent there and write its session id into the link. The bar then
+    /// closes on the new tab, which shows how the start went, prompts and
+    /// errors included.
+    fn start_session(&mut self) -> Option<Outcome> {
+        let (todo, kind) = self.selected_unstarted_link()?;
+        let current = self.current_item();
+        let workspace = current.map(|item| item.workspace_id.clone()).filter(|id| !id.is_empty());
+        let dir = todos::dir(&todo.note)
+            .map(String::from)
+            .or_else(|| current.map(|item| item.subtitle.clone()).filter(|cwd| !cwd.is_empty()))
+            .map(|dir| crate::pyos::expanduser(&dir));
+        let pane = match self.client.create_tab(workspace.as_deref(), dir.as_deref(), &todo.title) {
+            Ok(pane) => pane,
+            Err(error) => {
+                self.flash(format!("cannot open a tab: {}", error.message));
+                return None;
+            }
+        };
+        // Claude takes its id up front, so the link holds even when Claude
+        // stops at a prompt (trust this folder?) before Herdr sees a session.
+        let chosen = (kind == "claude").then(todos::new_session_id);
+        let args: Vec<String> = chosen.iter().flat_map(|id| ["--session-id".to_string(), id.clone()]).collect();
+        let command = self.config.session_commands.get(kind).and_then(|c| c.as_str()).map(String::from);
+        let reported = match command {
+            Some(command) if chosen.is_some() => {
+                let _ = self.client.run_in_pane(&pane, &format!("{} {}", command, args.join(" ")));
+                None
+            }
+            Some(command) => match self.client.run_in_pane(&pane, &command) {
+                Ok(()) => self.wait_for_session(&pane, kind),
+                Err(_) => None,
+            },
+            None => self.client.start_agent(&pane, kind, &args).ok().and_then(|agent| session_of(&agent, &Value::Null)),
+        }
+        .map(|(_, id)| id);
+        if let Some(id) = chosen.or(reported) {
+            self.change_todos(None, |list| match list.iter_mut().find(|t| **t == todo) {
+                Some(slot) => {
+                    slot.note = todos::with_session(&slot.note, kind, &id);
+                    true
+                }
+                None => false,
+            });
+        }
+        Some(Outcome::Cancel)
+    }
+
+    /// The `kind` session that a command typed into `pane` started, once
+    /// Herdr sees it. The shell and agent take a few seconds; 30 is plenty.
+    fn wait_for_session(&mut self, pane: &str, kind: &str) -> Option<(&'static str, String)> {
+        let deadline = monotonic() + 30.0;
+        loop {
+            let session = self.client.pane(pane).ok().and_then(|pane| session_of(&pane, &Value::Null));
+            if session.as_ref().is_some_and(|(found, _)| *found == kind) || monotonic() >= deadline {
+                return session.filter(|(found, _)| *found == kind);
+            }
+            crate::client::sleep(0.25);
+        }
+    }
+
+    /// The row you opened the bar from.
+    fn current_item(&self) -> Option<&Item> {
+        let key = self.current_key.as_ref()?;
+        self.items().iter().find(|item| &item.key == key)
+    }
+
+    /// The agent row of the selected todo's session, when a pane has it open.
+    fn selected_linked_agent(&self) -> Option<usize> {
+        self.linked_agent(&self.selected_todo()?)
+    }
+
+    /// The session of the agent you opened the bar from, if a todo can link it.
+    fn current_session(&self) -> Option<(&'static str, String)> {
+        self.current_item()?.session.clone()
+    }
+
+    /// Enter on the todo filter with text typed: add it, linked to the
+    /// session you came from, with the `#tag` words typed or else the
+    /// default tag.
+    fn add_todo(&mut self) {
+        let (title, mut tags) = todos::split_tags(&self.query);
+        if tags.is_empty() {
+            tags.extend(self.config.todo_tag.clone());
+        }
+        let session = self.current_session();
+        let mut lines: Vec<String> = Vec::new();
+        if let Some((kind, id)) = &session {
+            lines.push(todos::session_line(kind, id));
+            // The folder goes with the link, so a new session for it starts there.
+            let cwd = self.current_item().map(|item| item.subtitle.clone()).filter(|cwd| !cwd.is_empty());
+            lines.extend(cwd.map(|cwd| todos::dir_line(&cwd)));
+        }
+        if !tags.is_empty() {
+            lines.push(todos::tags_line(&tags));
+        }
+        lines.extend(self.today.as_deref().map(todos::created_line));
+        let note = lines.join("\n");
+        let todo = Todo { title: title.clone(), note, done: false };
+        if self.change_todos(None, |list| {
+            list.push(todo);
+            true
+        }) == Some(true)
+        {
+            self.set_query(String::new(), None);
+            self.selected = self.rows.len().saturating_sub(1);
+            // A todo tagged away from the default is out of the list now; the
+            // flash says where it went.
+            let title = format!("{}{}", title, tags.iter().map(|tag| format!(" #{}", tag)).collect::<String>());
+            match session {
+                Some(_) => self.flash(format!("added {}, linked to {}", title, self.current_title)),
+                None => self.flash(format!("added {}", title)),
+            }
+        }
+    }
+
+    /// Mark the selected todo done. It stays in the file, out of the lists
+    /// until a search finds it.
+    fn complete_todo(&mut self) {
+        let Some(todo) = self.selected_todo() else { return };
+        let keep = self.selected;
+        let title = todo.title.clone();
+        let today = self.today.clone();
+        let outcome = self.change_todos(None, |list| match list.iter_mut().find(|t| **t == todo) {
+            Some(slot) => {
+                slot.done = true;
+                if let Some(today) = &today {
+                    slot.note = todos::with_completed(&slot.note, today);
+                }
+                true
+            }
+            None => false,
+        });
+        self.selected = keep.min(self.rows.len().saturating_sub(1));
+        match outcome {
+            Some(true) => self.flash(format!("done: {}", title)),
+            Some(false) => self.flash("that todo changed elsewhere; list reloaded"),
+            None => {}
+        }
+    }
+
+    /// Save what the editor returned over `before`.
+    pub fn finish_edit(&mut self, before: Todo, edited: std::result::Result<(String, String), String>) {
+        let (title, note) = match edited {
+            Ok(edited) => edited,
+            Err(message) => return self.flash(message),
+        };
+        if title.is_empty() {
+            return self.flash("empty title; todo unchanged");
+        }
+        let after = Todo { title, note, done: before.done };
+        if after == before {
+            return self.flash("todo unchanged");
+        }
+        let keep = self.rows.get(self.selected).map(|row| self.pool[row.item].key.clone());
+        let outcome = self.change_todos(keep, |list| match list.iter_mut().find(|t| **t == before) {
+            Some(slot) => {
+                *slot = after;
+                true
+            }
+            None => false,
+        });
+        match outcome {
+            Some(true) => self.flash("todo saved"),
+            Some(false) => self.flash("that todo changed elsewhere; edit not saved"),
+            None => {}
+        }
     }
 
     fn page(&self) -> isize {
@@ -940,6 +1307,10 @@ impl Bar {
             return None;
         }
         if target == self.selected as i128 {
+            if self.scope == "todo" || self.selected_todo().is_some() {
+                self.pending_edit = self.selected_todo();
+                return None;
+            }
             return Some(Outcome::Confirm);
         }
         self.selected = target as usize;
@@ -1064,6 +1435,8 @@ impl Bar {
         let mut rows: Vec<String> = Vec::new();
         let chip = scope_chip(self.scope);
         let placeholder = match (self.config.actions, layout.inner_width >= 62) {
+            _ if self.scope == "todo" => PLACEHOLDER_TODO,
+            _ if self.scope == "done" => PLACEHOLDER_DONE,
             (false, true) => PLACEHOLDER,
             (false, false) => PLACEHOLDER_SHORT,
             (true, true) => PLACEHOLDER_ACTIONS,
@@ -1095,7 +1468,10 @@ impl Bar {
         let selected = if self.rows.is_empty() { None } else { Some(self.rows[self.selected].item) };
         let mut preview_body: Vec<String> = Vec::new();
         if layout.preview_width != 0 {
-            let (lines, loading) = self.preview_lines(selected);
+            let (lines, loading) = match self.selected_todo() {
+                Some(todo) => (todo.note.lines().map(|line| sanitize(line, " ")).collect(), false),
+                None => self.preview_lines(selected),
+            };
             preview_body = render::render_preview(
                 &self.theme,
                 selected.map(|i| &self.pool[i]),
@@ -1200,31 +1576,72 @@ impl Bar {
         if self.pending_rename.is_some() {
             return render::render_footer(&self.theme, width, &[("⏎", "save"), ("esc", "keep"), ("^u", "clear")], "renaming");
         }
-        let close_key = if self.backspace_closes() { "⌫" } else { "⌦" };
-        let runs = !self.rows.is_empty() && self.selected_item().kind == KIND_ACTION;
-        let mut hints: Vec<(&str, &str)> = vec![
-            ("↑↓", "move"),
-            ("⏎", if runs { "run" } else { "jump" }),
-            ("⇥", "scope"),
-            // Backspace only reaches the close once there is nothing left for
-            // it to erase, so the footer names whichever key works right now.
-            (close_key, "close"),
-            ("^r", "rename"),
-            ("^o", "preview"),
-            ("esc", "quit"),
-        ];
+        let todo = self.selected_todo();
+        let on_todo = todo.is_some();
+        let mut hints: Vec<(&str, &str)> = if is_todo_scope(self.scope) || on_todo {
+            let adds = self.scope == "todo" && !clean_str(&self.query).is_empty();
+            let jumps = !adds && todo.as_ref().is_some_and(|todo| self.linked_agent(todo).is_some());
+            let starts = !adds && self.selected_unstarted_link().is_some();
+            let mut hints = vec![("↑↓", "move"), ("⏎", if adds { "add" } else { "edit" })];
+            if jumps {
+                hints.push(("^j", "jump"));
+            } else if starts {
+                hints.push(("^j", "new session"));
+            }
+            if todo.as_ref().is_some_and(|todo| !todo.done) {
+                hints.push((if self.query.is_empty() { "␣" } else { "^x" }, "done"));
+            }
+            if self.query.is_empty() {
+                match self.scope {
+                    "todo" => hints.push(("^d", "show done")),
+                    "done" => hints.push(("^d", "show open")),
+                    _ => {}
+                }
+            }
+            hints.push(if is_todo_scope(self.scope) { ("⌫", "back") } else { ("⇥", "scope") });
+            hints.push(("esc", "quit"));
+            hints
+        } else {
+            let close_key = if self.backspace_closes() { "⌫" } else { "⌦" };
+            let runs = !self.rows.is_empty() && self.selected_item().kind == KIND_ACTION;
+            vec![
+                ("↑↓", "move"),
+                ("⏎", if runs { "run" } else { "jump" }),
+                ("⇥", "scope"),
+                // Backspace only reaches the close once there is nothing left for
+                // it to erase, so the footer names whichever key works right now.
+                (close_key, "close"),
+                ("^r", "rename"),
+                ("^o", "preview"),
+                ("esc", "quit"),
+            ]
+        };
         if width < 52 {
             hints = vec![("↑↓", ""), ("⏎", ""), ("esc", "")];
         }
+        // Done todos count only while a search shows some of them.
+        let hidden = if self.rows.iter().any(|row| is_done_todo(&self.pool[row.item])) {
+            0
+        } else {
+            self.todo_items().iter().filter(|item| is_done_todo(item)).count()
+        };
         let total = match self.scope {
             "pane" => self.pane_items().len(),
             "action" => self.action_items().len(),
-            "all" => self.pool.len(),
+            "todo" => self.todo_items().len() - hidden,
+            "done" => self.todo_items().iter().filter(|item| is_done_todo(item)).count(),
+            "all" => self.pool.len() - hidden,
             _ => self.items().len(),
         };
         // Headings the tree adds to give a match its place are not matches.
         let shown = self.rows.len() - self.tree_headers;
-        let counter = if shown != total { format!("{}/{}", shown, total) } else { total.to_string() };
+        let mut counter = if shown != total { format!("{}/{}", shown, total) } else { total.to_string() };
+        if is_todo_scope(self.scope) {
+            // The tag the list is filtered to, so the todos it hides are not a mystery.
+            let named = self.named_tags(&split_query(&self.query));
+            let tags = if named.is_empty() { self.config.todo_tag.iter().cloned().collect() } else { named };
+            counter = format!("{}{}", tags.iter().map(|tag| format!("#{} ", tag)).collect::<String>(), counter);
+        }
         render::render_footer(&self.theme, width, &hints, &counter)
     }
 
@@ -1247,6 +1664,7 @@ impl Bar {
                 match outcome {
                     Some(Outcome::Cancel) => return None,
                     Some(Outcome::Confirm) => return if self.rows.is_empty() { None } else { Some(self.rows[self.selected].item) },
+                    Some(Outcome::Jump(item)) => return Some(item),
                     None => {}
                 }
             } else if let Some(deadline) = escape_deadline {
@@ -1259,6 +1677,15 @@ impl Bar {
                 }
             }
 
+            if let Some(todo) = self.pending_edit.take() {
+                // The decoder starts fresh: nothing typed into the editor is ours.
+                decoder = KeyDecoder::new();
+                escape_deadline = None;
+                match terminal.suspended(|| todos::edit(&todo)) {
+                    Some(edited) => self.finish_edit(todo, edited),
+                    None => self.flash("editing a todo needs macOS or Linux"),
+                }
+            }
             if terminal.take_resize() {
                 self.invalidate();
             }
@@ -1619,6 +2046,40 @@ mod tests {
                     }
                 }
             }
+            "tab.create" => {
+                state.calls.push(vec!["tab_create".into(), s(&params, "workspace_id"), s(&params, "label"), s(&params, "cwd")]);
+                result.insert("root_pane", pyjson::loads(r#"{"pane_id": "w1:p99"}"#).unwrap());
+            }
+            "pane.send_input" => {
+                state.calls.push(vec!["input".into(), s(&params, "pane_id"), s(&params, "text")]);
+            }
+            "pane.get" => {
+                // The typed command has started an omp session by now.
+                let typed = state.calls.iter().any(|call| call[0] == "input");
+                state.calls.push(vec!["pane_get".into(), s(&params, "pane_id")]);
+                let path = format!("/home/me/.omp/agent/sessions/-work-app/2026-11-30T21-20-29-563Z_{}.jsonl", NEW_SESSION);
+                let pane = if typed {
+                    format!(r#"{{"agent": "omp", "agent_session": {{"agent": "omp", "kind": "path", "value": "{}"}}}}"#, path)
+                } else {
+                    "{}".to_string()
+                };
+                result.insert("pane", pyjson::loads(&pane).unwrap());
+            }
+            "agent.start" => {
+                let kind = s(&params, "kind");
+                let args: Vec<String> = match params.get("args") {
+                    Value::List(args) => args.iter().map(|a| a.as_str().unwrap_or("").to_string()).collect(),
+                    _ => Vec::new(),
+                };
+                state.calls.push(vec!["start".into(), s(&params, "pane_id"), kind.clone(), s(&params, "name"), args.join(" ")]);
+                if kind == "claude" {
+                    // As a real Claude does at its folder trust prompt.
+                    return err("agent todo-w1-p99 is blocked during startup and is not ready for prompts");
+                }
+                let path = format!("/home/me/.omp/agent/sessions/-work-app/2026-11-30T21-20-29-563Z_{}.jsonl", NEW_SESSION);
+                let session = format!(r#"{{"agent": "{}", "kind": "path", "value": "{}"}}"#, kind, path);
+                result.insert("agent", pyjson::loads(&format!(r#"{{"agent": "{}", "agent_session": {}}}"#, kind, session)).unwrap());
+            }
             "workspace.focus" => state.calls.push(vec!["workspace".into(), s(&params, "workspace_id")]),
             "tab.focus" => state.calls.push(vec!["tab".into(), s(&params, "tab_id")]),
             "agent.focus" => state.calls.push(vec!["agent".into(), s(&params, "target")]),
@@ -1772,6 +2233,7 @@ mod tests {
         outcome.map(|o| match o {
             Outcome::Cancel => "cancel",
             Outcome::Confirm => "confirm",
+            Outcome::Jump(_) => "jump",
         })
     }
 
@@ -2753,6 +3215,420 @@ mod tests {
         press(&mut t.bar, &[b"\x1b[D\x1b[D"]);
         press(&mut t.bar, &[b"\x04"]);
         assert_eq!(t.bar.query, "wek");
+    }
+
+    // -- TodoTest ---------------------------------------------------------------
+
+    /// `bar()` with its todo file in a fresh directory holding `text`.
+    #[cfg(unix)]
+    fn todo_bar(text: Option<&str>) -> (T, testutil::TempDir) {
+        todo_bar_with(testutil::snapshot(), text)
+    }
+
+    #[cfg(unix)]
+    fn todo_bar_with(snapshot: Value, text: Option<&str>) -> (T, testutil::TempDir) {
+        let dir = testutil::TempDir::new();
+        let path = dir.path().join("todos.md");
+        if let Some(text) = text {
+            std::fs::write(&path, text).unwrap();
+        }
+        let env = testutil::env_lock();
+        let fake = Fake::new(snapshot);
+        let mut client = fake.client();
+        let config = Config::default();
+        let pool = client.snapshot().map(|snapshot| Pool::build(&snapshot, &config));
+        let mut bar = Bar::new(client, config, Recents::new(None), Theme::new(None, None, None));
+        bar.todo_path = Some(path);
+        bar.bootstrap(pool, Vec::new()).expect("bootstrap");
+        (T { bar, fake, _env: env }, dir)
+    }
+
+    #[cfg(unix)]
+    fn todo_file(dir: &testutil::TempDir) -> String {
+        std::fs::read_to_string(dir.path().join("todos.md")).unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ampersand_shows_only_the_todos_in_file_order() {
+        let (mut t, _dir) = todo_bar(Some("# mine\n- b first\n  why\n- a second\n"));
+        press(&mut t.bar, &[b"&"]);
+        assert_eq!(t.bar.scope, "todo");
+        assert_eq!(titles(&t.bar), ["b first", "a second"]);
+        assert_eq!(row_item(&t.bar, 0).detail, "why");
+        press(&mut t.bar, &[b"\x7f"]);
+        assert_eq!(t.bar.scope, "all");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn everything_lists_todos_after_the_places_and_before_the_actions() {
+        let (mut t, _dir) = todo_bar(Some("- b first\n- a second\n"));
+        let kinds = kinds(&t.bar);
+        let first_todo = kinds.iter().position(|kind| *kind == KIND_TODO).expect("todos are in everything");
+        assert!(first_todo > 0, "a fresh bar still opens on a place");
+        assert!(kinds[first_todo..].iter().all(|kind| *kind == KIND_TODO));
+        assert_eq!(titles(&t.bar)[first_todo..], ["b first", "a second"]);
+        // A search finds them too, behind a place that matches as well.
+        press(&mut t.bar, &[b"first"]);
+        assert!(titles(&t.bar).contains(&"b first".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typing_todo_narrows_everything_to_the_todos() {
+        let (mut t, _dir) = todo_bar(Some("- fix login\n- buy milk\n"));
+        press(&mut t.bar, &[b"Todo"]);
+        assert_eq!(t.bar.scope, "all", "the word is a search, not a filter switch");
+        assert_eq!(titles(&t.bar), ["fix login", "buy milk"]);
+        press(&mut t.bar, &[b" milk"]);
+        assert_eq!(titles(&t.bar), ["buy milk"]);
+        // Enter opens the todo instead of jumping.
+        press(&mut t.bar, &[b"\r"]);
+        assert_eq!(t.bar.pending_edit.take().map(|todo| todo.title), Some("buy milk".into()));
+        assert!(t.fake.calls("focus").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enter_adds_the_typed_todo_to_the_file() {
+        let (mut t, dir) = todo_bar(None);
+        // Sigils are text here: "&" and "@" go into the todo.
+        press(&mut t.bar, &[b"&", b"@bob & co", b"\r"]);
+        assert_eq!(todo_file(&dir), "- @bob & co\n");
+        assert_eq!(t.bar.query, "");
+        assert_eq!(titles(&t.bar), ["@bob & co"]);
+        assert!(t.fake.calls("focus").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn space_marks_the_selected_todo_done_and_only_it() {
+        let (mut t, dir) = todo_bar(Some("- one\n- two\n  ctx\n- three\n"));
+        press(&mut t.bar, &[b"&", b"\x1b[B", b" "]);
+        assert_eq!(todo_file(&dir), "- one\n- [x] two\n  ctx\n- three\n");
+        assert_eq!(titles(&t.bar), ["one", "three"]);
+        assert_eq!(t.bar.selected, 1);
+        assert_eq!(t.bar.status.take().as_deref(), Some("done: two"));
+        let footer = crate::textutil::strip_ansi(&t.bar.footer(80));
+        assert!(footer.trim_end().ends_with('2'), "the count leaves out the done todo: {:?}", footer);
+        // Inside a todo a space is a space.
+        press(&mut t.bar, &[b"buy milk", b"\r"]);
+        assert_eq!(todo_file(&dir), "- one\n- [x] two\n  ctx\n- three\n- buy milk\n");
+        assert!(t.fake.calls("close").is_empty(), "no tab was closed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn space_marks_a_todo_done_in_everything_but_not_a_place() {
+        let (mut t, dir) = todo_bar(Some("- one\n"));
+        let places = t.bar.rows.len() - 1;
+        press(&mut t.bar, &[b" "]);
+        assert_eq!(todo_file(&dir), "- one\n", "space on a tab does nothing");
+        assert_eq!(t.bar.rows.len(), places + 1);
+        t.bar.selected = places;
+        press(&mut t.bar, &[b" "]);
+        assert_eq!(todo_file(&dir), "- [x] one\n");
+        assert_eq!(t.bar.rows.len(), places);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_search_finds_a_done_todo_and_opens_its_context() {
+        let (mut t, _dir) = todo_bar(Some("- open\n- [x] shipped login\n  the notes\n"));
+        assert!(!titles(&t.bar).contains(&"shipped login".to_string()), "hidden in Everything");
+        press(&mut t.bar, &[b"todo"]);
+        assert_eq!(titles(&t.bar), ["open"], "the word alone lists the open todos");
+        press(&mut t.bar, &[b" login"]);
+        assert_eq!(titles(&t.bar), ["shipped login"]);
+        assert_eq!(row_item(&t.bar, 0).status, TODO_DONE);
+        press(&mut t.bar, &[b"\x15", b"shipped"]);
+        assert!(titles(&t.bar).contains(&"shipped login".to_string()), "a plain search finds it too");
+        press(&mut t.bar, &[b"\x15", b"&"]);
+        assert_eq!(titles(&t.bar), ["open"], "the todo list leaves it out");
+        press(&mut t.bar, &[b"\x7f", b"todo login", b"\r"]);
+        let todo = t.bar.pending_edit.take().expect("Enter opens the done todo");
+        assert_eq!((todo.title.as_str(), todo.note.as_str(), todo.done), ("shipped login", "the notes", true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_d_in_the_todo_list_shows_the_done_todos_newest_first() {
+        let text = "- open\n- [x] by hand\n- [x] older\n  completed: 2026-11-01\n- [x] newer\n  completed: 2026-11-30\n";
+        let (mut t, _dir) = todo_bar(Some(text));
+        press(&mut t.bar, &[b"&"]);
+        let footer = crate::textutil::strip_ansi(&t.bar.footer(120));
+        assert!(footer.contains("^d show done"), "{footer:?}");
+        press(&mut t.bar, &[b"\x04"]);
+        assert_eq!(t.bar.scope, "done");
+        assert_eq!(titles(&t.bar), ["newer", "older", "by hand"]);
+        let footer = crate::textutil::strip_ansi(&t.bar.footer(120));
+        assert!(footer.contains("^d show open") && !footer.contains("␣"), "{footer:?}");
+        assert!(footer.trim_end().ends_with('3'), "{footer:?}");
+        // The input searches them, and space does not mark anything.
+        press(&mut t.bar, &[b" ", b"nex", b"\x1b[D", b"\x04"]);
+        assert_eq!((t.bar.scope, t.bar.query.as_str()), ("done", "ne"), "with text, ^d deletes forward");
+        assert_eq!(titles(&t.bar), ["newer"]);
+        press(&mut t.bar, &[b"\r"]);
+        assert_eq!(t.bar.pending_edit.take().map(|todo| todo.title), Some("newer".into()));
+        // ^u would leave the list; backspace clears the search and stays.
+        press(&mut t.bar, &[b"\x7f", b"\x7f", b"\x04"]);
+        assert_eq!(t.bar.scope, "todo");
+        assert_eq!(titles(&t.bar), ["open"]);
+        press(&mut t.bar, &[b"\x04", b"\x7f"]);
+        assert_eq!(t.bar.scope, "all");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn todos_are_dated_when_added_and_when_done_and_show_their_days_open() {
+        let (mut t, dir) = todo_bar(Some("- old\n  why\n  created: 2026-11-28\n"));
+        t.bar.today = Some("2026-12-02".into());
+        press(&mut t.bar, &[b"&", b"new", b"\r"]);
+        assert_eq!(todo_file(&dir), "- old\n  why\n  created: 2026-11-28\n- new\n  created: 2026-12-02\n");
+        assert_eq!(row_item(&t.bar, 0).meta, ["open 4d"]);
+        assert_eq!(row_item(&t.bar, 1).meta, ["open 0d"]);
+        assert_eq!(row_item(&t.bar, 1).detail, "", "the date is not the summary");
+        press(&mut t.bar, &[b"\x1b[A", b" "]);
+        assert_eq!(todo_file(&dir), "- [x] old\n  why\n  created: 2026-11-28\n  completed: 2026-12-02\n- new\n  created: 2026-12-02\n");
+        press(&mut t.bar, &[b"\x04"]);
+        assert_eq!(row_item(&t.bar, 0).meta, ["done 2026-12-02", "open 4d"]);
+    }
+
+    #[cfg(unix)]
+    fn tagged_bar() -> (T, testutil::TempDir) {
+        let (mut t, dir) = todo_bar(Some(
+            "- fix login\n  tags: work\n- buy milk\n- sell screen\n  tags: game\n- hearts\n  tags: Game, #art\n",
+        ));
+        t.bar.config.todo_tag = Some("work".into());
+        (t, dir)
+    }
+
+    #[cfg(unix)]
+    /// The todos a search finds, in file order: the score orders them.
+    fn todo_titles(bar: &Bar) -> Vec<String> {
+        let mut found: Vec<&String> = bar.rows.iter().filter_map(|row| bar.todo_of(&bar.pool[row.item])).map(|todo| &todo.title).collect();
+        found.sort_by_key(|title| bar.todos.iter().position(|todo| todo.title == **title));
+        found.into_iter().cloned().collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_default_tag_filters_the_todos_until_a_search_names_another() {
+        let (mut t, _dir) = tagged_bar();
+        press(&mut t.bar, &[b"&"]);
+        assert_eq!(titles(&t.bar), ["fix login", "buy milk"], "untagged todos stay in");
+        let footer = crate::textutil::strip_ansi(&t.bar.footer(110));
+        assert!(footer.trim_end().ends_with("#work 2/4"), "{:?}", footer);
+        press(&mut t.bar, &[b"\x7f", b"game"]);
+        assert_eq!(todo_titles(&t.bar), ["sell screen", "hearts"]);
+        press(&mut t.bar, &[b" art"]);
+        assert_eq!(todo_titles(&t.bar), ["hearts"], "every named tag must match");
+        press(&mut t.bar, &[b"\x15", b"#game"]);
+        assert_eq!(todo_titles(&t.bar), ["sell screen", "hearts"], "with # too");
+        press(&mut t.bar, &[b"\x15", b"sell"]);
+        assert!(todo_titles(&t.bar).is_empty(), "a plain search keeps the default tag");
+        press(&mut t.bar, &[b"\x15", b"milk"]);
+        assert_eq!(todo_titles(&t.bar), ["buy milk"]);
+        t.bar.config.todo_tag = None;
+        press(&mut t.bar, &[b"\x15", b"&"]);
+        assert_eq!(titles(&t.bar), ["fix login", "buy milk", "sell screen", "hearts"], "no default, no filter");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_x_marks_a_todo_done_while_a_tag_search_is_typed() {
+        let (mut t, dir) = tagged_bar();
+        press(&mut t.bar, &[b"game"]);
+        let first = todo_titles(&t.bar)[0].clone();
+        t.bar.selected = t.bar.rows.iter().position(|row| t.bar.pool[row.item].title == first).unwrap();
+        let footer = crate::textutil::strip_ansi(&t.bar.footer(110));
+        assert!(footer.contains("^x done") && !footer.contains("␣"), "{footer:?}");
+        press(&mut t.bar, &[b"\x18"]);
+        assert_eq!(t.bar.status.take(), Some(format!("done: {}", first)));
+        assert!(todo_file(&dir).contains(&format!("- [x] {}\n", first)), "{}", todo_file(&dir));
+        assert_eq!(t.bar.query, "game", "the search stays");
+        let done = todo_file(&dir);
+        press(&mut t.bar, &[b"\x18"]);
+        assert_eq!(todo_file(&dir), done, "^x on a done todo changes nothing");
+        assert!(t.bar.status.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_todo_takes_its_typed_tags_or_the_default() {
+        let (mut t, dir) = tagged_bar();
+        press(&mut t.bar, &[b"&", b"glossary #game"]);
+        assert_eq!(titles(&t.bar), ["sell screen", "hearts"], "the list shows where it will go");
+        press(&mut t.bar, &[b"\r"]);
+        assert!(todo_file(&dir).ends_with("- glossary\n  tags: game\n"), "{}", todo_file(&dir));
+        assert_eq!(t.bar.status.as_deref(), Some("added glossary #game"));
+        assert_eq!(titles(&t.bar), ["fix login", "buy milk"], "back on the default tag");
+        press(&mut t.bar, &[b"game", b"\r"]);
+        assert!(todo_file(&dir).ends_with("- game\n  tags: work\n"), "a word without # is title: {}", todo_file(&dir));
+        assert_eq!(titles(&t.bar), ["fix login", "buy milk", "game"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changes_go_to_the_todo_as_it_is_in_the_file_now() {
+        let (mut t, dir) = todo_bar(Some("- one\n- two\n"));
+        press(&mut t.bar, &[b"&", b"\x1b[B"]);
+        // Another bar, or a hand edit, put a todo in front of "two".
+        std::fs::write(dir.path().join("todos.md"), "- zero\n- one\n- two\n").unwrap();
+        press(&mut t.bar, &[b" "]);
+        assert_eq!(todo_file(&dir), "- zero\n- one\n- [x] two\n");
+        std::fs::write(dir.path().join("todos.md"), "- other\n").unwrap();
+        press(&mut t.bar, &[b" "]);
+        assert_eq!(todo_file(&dir), "- other\n", "a todo that is gone is not marked by position");
+        assert!(t.bar.status.as_deref().unwrap_or("").contains("changed elsewhere"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_enter_queues_the_selected_todo_for_the_editor() {
+        let (mut t, dir) = todo_bar(Some("- one\n- two\n"));
+        press(&mut t.bar, &[b"&", b"\x1b[B", b"\r"]);
+        let todo = t.bar.pending_edit.take().expect("an edit is queued");
+        assert_eq!(todo.title, "two");
+        t.bar.finish_edit(todo, Ok(("two, renamed".into(), "the long\n\nversion".into())));
+        assert_eq!(todo_file(&dir), "- one\n- two, renamed\n  the long\n\n  version\n");
+        assert_eq!(t.bar.selected, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_or_empty_edit_saves_nothing() {
+        let (mut t, dir) = todo_bar(Some("- one\n"));
+        press(&mut t.bar, &[b"&", b"\r"]);
+        let todo = t.bar.pending_edit.take().unwrap();
+        t.bar.finish_edit(todo.clone(), Err("vi exited with 1; todo unchanged".into()));
+        t.bar.finish_edit(todo.clone(), Ok((String::new(), "note".into())));
+        assert_eq!(todo_file(&dir), "- one\n");
+        assert!(t.bar.status.as_deref().unwrap_or("").contains("empty title"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_todo_file_is_reported() {
+        let (mut t, dir) = todo_bar(None);
+        // A file where the todo file's folder should be: nothing can be saved.
+        std::fs::write(dir.path().join("blocker"), "").unwrap();
+        t.bar.todo_path = Some(dir.path().join("blocker").join("todos.md"));
+        press(&mut t.bar, &[b"&", b"lost?", b"\r"]);
+        assert!(t.bar.status.as_deref().unwrap_or("").contains("cannot"));
+        assert_eq!(t.bar.query, "lost?", "what was typed is kept");
+    }
+
+    #[cfg(unix)]
+    const SESSION: &str = "01a21e61-e3b8-7000-8784-abaa478534e2";
+
+    /// The session the fake's `agent.start` reports.
+    #[cfg(unix)]
+    const NEW_SESSION: &str = "01a22e54-a77b-7000-86d6-bcc2c310655d";
+
+    /// The fixture with the focused agent, `w1:p3`, made an oh-my-pi session.
+    #[cfg(unix)]
+    fn omp_snapshot() -> Value {
+        let mut snapshot = testutil::snapshot();
+        let Some(Value::List(agents)) = snapshot.as_dict_mut().unwrap().get_mut("agents") else { panic!("agents") };
+        let agent = agents.iter_mut().find(|a| a.get("pane_id").as_str() == Some("w1:p3")).unwrap().as_dict_mut().unwrap();
+        agent.insert("agent", Value::str("omp"));
+        let path = format!("/home/me/.omp/agent/sessions/-work-app/2026-11-27T19-01-01-496Z_{}.jsonl", SESSION);
+        agent.insert("agent_session", pyjson::loads(&format!(r#"{{"agent": "omp", "kind": "path", "value": "{}"}}"#, path)).unwrap());
+        snapshot
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_todo_added_from_an_omp_pane_is_linked_to_its_session() {
+        let (mut t, dir) = todo_bar_with(omp_snapshot(), None);
+        let cwd = t.bar.current_item().unwrap().subtitle.clone();
+        assert!(!cwd.is_empty());
+        press(&mut t.bar, &[b"&", b"ship it", b"\r"]);
+        assert_eq!(todo_file(&dir), format!("- ship it\n  omp: {}\n  dir: {}\n", SESSION, cwd));
+        assert_eq!(row_item(&t.bar, 0).detail, "", "the link is not the todo's summary");
+        assert!(t.bar.status.as_deref().unwrap_or("").contains("linked to"));
+        drop(t);
+        // From a pane that is not pi or oh-my-pi there is nothing to link.
+        let (mut t, dir) = todo_bar(None);
+        press(&mut t.bar, &[b"&", b"ship it", b"\r"]);
+        assert_eq!(todo_file(&dir), "- ship it\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_j_on_a_linked_todo_jumps_to_its_live_session() {
+        let text = format!("- linked\n  omp: {}\n- gone\n  omp: 01a21e61-0000-7000-8784-abaa478534e2\n- last\n", SESSION);
+        let (mut t, _dir) = todo_bar_with(omp_snapshot(), Some(&text));
+        press(&mut t.bar, &[b"&"]);
+        assert!(t.bar.footer(80).contains("jump"));
+        match t.bar.handle_key("ctrl+j") {
+            Some(Outcome::Jump(item)) => assert_eq!(t.bar.pool[item].pane_id.as_deref(), Some("w1:p3")),
+            _ => panic!("^j should jump to the session"),
+        }
+        assert!(t.bar.pending_edit.is_none());
+        // Enter edits a linked todo, as any other.
+        assert_eq!(press(&mut t.bar, &[b"\r"]), None);
+        assert_eq!(t.bar.pending_edit.take().map(|todo| todo.title), Some("linked".into()));
+        // A session no pane has open: ^j is "down" again.
+        press(&mut t.bar, &[b"\x1b[B"]);
+        assert!(!t.bar.footer(80).contains("jump"));
+        assert_eq!(press(&mut t.bar, &[b"\n"]), None);
+        assert_eq!(t.bar.selected, 2);
+        assert!(t.bar.pending_edit.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_j_on_an_empty_link_starts_a_session_in_a_new_tab() {
+        let (mut t, dir) = todo_bar_with(omp_snapshot(), Some("- ship it\n  why\n  omp:\n"));
+        let current = t.bar.current_item().unwrap().clone();
+        press(&mut t.bar, &[b"&"]);
+        assert!(t.bar.footer(80).contains("new session"));
+        assert!(matches!(t.bar.handle_key("ctrl+j"), Some(Outcome::Cancel)), "the bar closes on the new tab");
+        // No dir: line, so the session starts in the folder you came from.
+        let cwd = crate::pyos::expanduser(&current.subtitle);
+        assert_eq!(t.fake.calls("tab_create"), [vec!["tab_create".to_string(), current.workspace_id, "ship it".into(), cwd]]);
+        assert_eq!(t.fake.calls("start"), [vec!["start".to_string(), "w1:p99".into(), "omp".into(), "todo-w1-p99".into(), String::new()]]);
+        assert_eq!(todo_file(&dir), format!("- ship it\n  why\n  omp: {}\n", NEW_SESSION));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_configured_command_starts_the_session_in_the_todos_folder() {
+        let (mut t, dir) = todo_bar(Some("- ship it\n  omp:\n  dir: /work/other\n"));
+        t.bar.config.session_commands.insert("omp", Value::str("om"));
+        press(&mut t.bar, &[b"&"]);
+        assert!(matches!(t.bar.handle_key("ctrl+j"), Some(Outcome::Cancel)));
+        assert_eq!(t.fake.calls("tab_create")[0][3], "/work/other");
+        assert_eq!(t.fake.calls("input"), [vec!["input".to_string(), "w1:p99".into(), "om".into()]]);
+        assert!(t.fake.calls("start").is_empty(), "Herdr's own start is not used");
+        assert_eq!(todo_file(&dir), format!("- ship it\n  omp: {}\n  dir: /work/other\n", NEW_SESSION));
+        drop(t);
+        // Claude through a command: the id goes on the command line, nothing waits.
+        let (mut t, dir) = todo_bar(Some("- review\n  claude:\n"));
+        t.bar.config.session_commands.insert("claude", Value::str("cl --fast"));
+        press(&mut t.bar, &[b"&"]);
+        t.bar.handle_key("ctrl+j");
+        let typed = t.fake.calls("input").remove(0).remove(2);
+        let id = typed.strip_prefix("cl --fast --session-id ").expect("the id is on the command line");
+        assert!(t.fake.calls("pane_get").is_empty());
+        assert_eq!(todo_file(&dir), format!("- review\n  claude: {}\n", id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_gets_its_session_id_up_front() {
+        let (mut t, dir) = todo_bar(Some("- review\n  claude:\n"));
+        press(&mut t.bar, &[b"&"]);
+        assert!(matches!(t.bar.handle_key("ctrl+j"), Some(Outcome::Cancel)));
+        let start = t.fake.calls("start").remove(0);
+        assert_eq!(start[2], "claude");
+        let id = start[4].strip_prefix("--session-id ").expect("the id is passed to claude").to_string();
+        assert!(crate::auto_title::is_session_id(&id));
+        // Claude stopped at a prompt, so Herdr reported nothing: the id still links.
+        assert_eq!(todo_file(&dir), format!("- review\n  claude: {}\n", id));
     }
 
     // -- RenameTest -------------------------------------------------------------

@@ -121,7 +121,7 @@ pub fn write_atomic(path: &Path, prefix: &str, suffix: &str, data: &[u8]) -> std
     result
 }
 
-fn create_temp(directory: &Path, prefix: &str, suffix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+pub(crate) fn create_temp(directory: &Path, prefix: &str, suffix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
     const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789_";
     let mut seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

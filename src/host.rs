@@ -6,7 +6,8 @@
 //! * exclusive file locks (flock on POSIX, a byte-range lock on Windows),
 //! * how the detached title worker is started,
 //! * the Windows named pipe behind `HERDR_SOCKET_PATH`,
-//! * how old a process is.
+//! * how old a process is,
+//! * today's local date.
 //!
 //! The terminal itself is the one exception: it has a backend per platform
 //! under `term`.
@@ -404,6 +405,29 @@ pub fn pipe_request(name: &str, payload: &[u8], timeout: f64) -> io::Result<Vec<
 #[cfg(not(windows))]
 pub fn pipe_request(_name: &str, _payload: &[u8], _timeout: f64) -> io::Result<Vec<u8>> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "named pipes exist only on Windows"))
+}
+
+// -- local date --------------------------------------------------------------
+
+/// Today's (year, month, day) in the local time zone.
+#[cfg(unix)]
+pub fn local_date() -> Option<(i64, i64, i64)> {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut local) }.is_null() {
+        return None;
+    }
+    Some((local.tm_year as i64 + 1900, local.tm_mon as i64 + 1, local.tm_mday as i64))
+}
+
+/// Today's (year, month, day) in the local time zone.
+#[cfg(windows)]
+pub fn local_date() -> Option<(i64, i64, i64)> {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut now = SYSTEMTIME::default();
+    unsafe { GetLocalTime(&mut now) };
+    Some((now.wYear as i64, now.wMonth as i64, now.wDay as i64))
 }
 
 // -- process age -------------------------------------------------------------

@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- Add a todo list. Todos are rows in Everything, after the tabs and before
+  the plugin actions. A query that starts with `todo` searches only the todos,
+  and `&` on an empty query switches to the todo list, where Enter adds the
+  typed todo. Enter on a todo opens it in `$VISUAL`, `$EDITOR` or `vi` to add
+  context, and `space` on an empty query marks it done. The list is
+  `~/.config/herdr/todos.md`: one `- title` line per todo, with its context
+  indented below. A symlinked file stays linked. The input hint now lists
+  `& todos`. Editing needs macOS or Linux.
+- Link a todo to an agent session. A todo added from an oh-my-pi, pi, Claude
+  Code or Codex pane gets a context line such as `omp: <session id>`, and
+  `ctrl+j` on that todo goes to the pane that has the session open. Enter still
+  opens the editor. On a link with no id, such as `claude:`, `ctrl+j` opens a
+  new tab in the current workspace, starts that agent and writes its session id
+  into the link. The tab opens in the folder on the todo's `dir:` line, which a
+  todo added from an agent pane gets. `session_commands` in `config.json` sets
+  the shell command that starts each agent, such as `{"omp": "om"}`.
+- A done todo stays in `todos.md` as `- [x] title`, with its context. It is
+  hidden from the lists, but a search still finds it, so you can open its
+  context or its session again.
+- `ctrl+d` on an empty query in the todo list shows the done todos, newest
+  first, and typing there searches them. `ctrl+d` again goes back to the open
+  todos. The footer shows `^d show done` or `^d show open`.
+- Date the todos. A new todo gets a `created: YYYY-MM-DD` line and a done one
+  a `completed: YYYY-MM-DD` line. The row shows the days a todo has been open
+  (`open 3d`), and on a done todo the date it was done
+  (`done 2026-12-01 · open 11d`). Todos added before this change have no
+  `created:` line and show no count.
+- Tag the todos. `#` words typed with a todo, such as `glossary #game`, go on a
+  `tags: game` line, and the row shows `#game`. A search finds a todo by its
+  tags. Set `"todo_tag": "work"` in `config.json` to show only the `work` todos
+  and the untagged ones, and to tag new todos `work`. A search that names
+  another tag, such as `game`, shows the todos with that tag instead.
+- `ctrl+x` marks the selected todo done while a search is typed. `space` does
+  it only on an empty query, because with text typed a space is part of the
+  search.
 - Add `"layout": "tree"` (#33), which groups the rows under their workspace
   with `├─`/`└─` branches, as Herdr's Go to picker does, while keeping the
   preview. Groups follow Herdr's workspace order, or their best match while
